@@ -11,6 +11,7 @@ test
   - [Ubuntu version](#ubuntu-version)
 - [Credit](#credit)
 - [Instructions](#instructions)
+- [Which hosting option is right for you?](#which-hosting-option-is-right-for-you)
 - [Pre-requisite](#pre-requisite)
   - [Windows](#windows)
   - [Mac / Linux](#mac--linux)
@@ -24,6 +25,7 @@ test
 - [Configuring the Valheim Server](#configuring-the-valheim-server)
 - [Starting the Valheim Server](#starting-the-valheim-server)
 - [Updating the Valheim Server](#updating-the-valheim-server)
+- [Backups](#backups)
 - [Crossplay (Console / Game Pass)](#crossplay-console--game-pass)
 - [Modding](#modding)
 - [Installer Self-update](#installer-self-update)
@@ -102,6 +104,25 @@ In this guide, we'll:
 
 If you have the knowledge of setting up a server on an alternative cloud provider or your own hardware you may skip ahead to [Installing the Valheim Dedicated Server](#Installing-the-Valheim-Dedicated-Server)
 
+# Which hosting option is right for you?
+
+Valheim's dedicated server is **x86_64-only** — there is no native ARM build. It needs roughly 2 GB RAM minimum and 4-6 GB for a busy world. That single fact drives every hosting trade-off below, because the only free cloud tier with enough RAM is ARM-based, which forces x86 emulation:
+
+| Option | Cost | Native x86? | Crossplay (Xbox) | Notes |
+|---|---|---|---|---|
+| **Oracle Ampere A1** (this guide) | Free | No — emulated (FEX/Box64) | Works, but **may be unstable** | Only free tier with enough RAM (4 OCPU / 24 GB). Capacity can be hard to get; idle instances are reclaimed. |
+| **Spare x86 PC / laptop at home** | Free* | **Yes** | **Stable** | *Free if you own the hardware. You run it 24/7 and forward UDP 2456-2457 on your router (exposes your home IP). A Raspberry Pi does **not** help — it's ARM, same emulation problem. |
+| **Small x86 VPS** (Hetzner, OVH, Contabo, Oracle paid x86, …) | ~$4-6/mo | **Yes** | **Stable** | The reliable fix for Xbox crossplay — no emulation. Prices vary. |
+| Google Cloud / AWS free tiers | Free | x86 | n/a | Only ~1 GB RAM — **too small for Valheim.** |
+
+**Rules of thumb:**
+
+- **Free is the hard requirement →** use this guide (Oracle Ampere A1). It's the best free option that exists; harden it with the built-in [automated backups](#backups).
+- **You need rock-solid Xbox crossplay →** run on **native x86** — a spare home PC (free) or a small x86 VPS (~$5/mo). Emulation is the root of crossplay crashes, and only native x86 removes it. See [Crossplay → Stability](#crossplay-console--game-pass).
+- **You want mods →** any option works, but crossplay must be **off** (mods and crossplay are mutually exclusive — see [Modding](#modding)).
+
+The rest of this guide covers the free Oracle Cloud (Ampere A1) path.
+
 # Pre-requisite
 
 ## Windows
@@ -154,6 +175,8 @@ Verify that we have a set of SSH key pairs
       6. Expand the little triangle next to the shape name to set the following:
          - OCPUs: `4`
          - Memory: `24GB`
+
+         These are the maximum of the Always Free Ampere allocation. Don't shrink them if you plan to use [Crossplay](#crossplay-console--game-pass) — PlayFab uses extra memory, and running low causes crashes.
       7. Click **Select shape**
       8. Click **Next**
    2. Security
@@ -280,23 +303,96 @@ To do this, log onto the VM then run the command `valheim_server update`
 This will stop the running server and update the server files.  
 Once done, you must start the server using `valheim_server start`
 
+# Backups
+
+The setup script installs **automated world backups**. A timer runs once a day and saves a timestamped, compressed copy of your world to `~/valheim_backups/`, keeping the most recent 14 (older ones are pruned automatically). This is in addition to the server's own in-game save — it protects you against a corrupted world, a fat-fingered command, or Oracle reclaiming an idle instance.
+
+You can also manage backups by hand:
+
+```bash
+valheim_server backup     # take a backup right now
+valheim_server backups    # list the backups you have
+```
+
+**Tuning the schedule / retention:**
+
+- Change retention: edit `~/valheim_server/backup_world.sh` (or run a one-off with `VALHEIM_BACKUP_RETENTION=30 valheim_server backup`).
+- Change frequency: edit the `OnCalendar=` line in `~/.config/systemd/user/valheim_backup.timer` (e.g. `OnCalendar=*-*-* *:00:00` for hourly), then `systemctl --user daemon-reload && systemctl --user restart valheim_backup.timer`.
+- Check the timer: `systemctl --user list-timers valheim_backup.timer`.
+
+**Restoring a backup:**
+
+```bash
+valheim_server stop
+tar -xzf ~/valheim_backups/valheim_world_YYYYMMDD-HHMMSS.tar.gz -C ~/valheim_data
+valheim_server start
+```
+
+**Offsite copies (recommended on free Oracle instances):** backups live on the same VM, so for real safety copy them somewhere else periodically — e.g. `scp` them to your PC, or push to OCI Object Storage (20 GB free) or another remote with `rclone`.
+
 # Crossplay (Console / Game Pass)
 
 **Note**: Crossplay on ARM architecture is currently experimental (thanks to **@bitdo1**).
 
-If you'd like to try it out, you can add the `-crossplay` flag to `~/valheim_server/start_server.custom.sh`.
+Crossplay is **required** for Xbox, console, and PC/Xbox Game Pass players to join — without it the server is Steam-only.
 
-This will configure the server to allow for crossplay support.  
-Do keep in mind that this is experimental and might cause the server to crash.  
-If this is the case, removing the flag will restore functionality.
+## Enabling crossplay
 
-After crossplay has been enabled, the join procedure is the same as normal using `IP:port`, however you can now also join by using a 6 digit code which can be found in the logs after the server has started (using the `valheim_server logs-live` command).  
-Example log message:  
-`Session "My Valheim server" with join code 295265 and IP 12.34.56.78:2456 is active with 0 player(s)`
+When you run the setup script it will ask:
 
-**Note:** Do keep in mind that the join code will change every time the server is restarted!
+```
+Enable crossplay?  (required for Xbox / Console / Game Pass players)
+```
+
+Answer `yes`. (You can also skip the prompt by running the script with `CROSSPLAY_SUPPORT=true`.)
+This installs the extra PlayFab dependency and adds the `-crossplay` flag to the server, then `valheim_server restart` (or `start`) applies it.
+
+**Already had a server before this change?** Your existing `~/valheim_server/start_server.custom.sh` won't pick up the flag (the script only generates it once). Regenerate it:
+
+```bash
+rm ~/valheim_server/start_server.custom.sh
+bash ./setup_valheim_server.sh   # answer "yes" to crossplay
+```
+
+To disable crossplay later, re-run the script and answer `no`, then restart the server.
+
+## How players join
+
+- **Steam players** can use the server browser or `IP:2456` as normal.
+- **Xbox / console / PC Game Pass players** join with the **6-digit join code** — they cannot enter an `IP:port`. The code appears in the logs once the server is up (`valheim_server logs-live`):  
+  `Session "My Valheim server" with join code 295265 and IP 12.34.56.78:2456 is active with 0 player(s)`  
+  In game: **Join Game → Add server → paste the code**. Each player must also have crossplay enabled in their own game settings.
+
+**Note:** The join code **changes every time the server restarts** (including the automatic restart after a crash), so re-share it after a restart.
+
+## Stability (please read)
+
+Crossplay uses Microsoft's PlayFab networking, which is heavily multi-threaded native x86_64 code. Because the server runs under x86_64 emulation on ARM, this is the most crash-prone part of the setup (see [issue #8](https://github.com/husjon/valheim_server_oci_setup/issues/8)). For the best chance at a stable session:
+
+- **Keep the default FEX emulator** — do *not* set `USE_BOX`. FEX emulates x86 memory ordering (TSO) correctly by default, which is what PlayFab needs. Don't disable TSO for performance.
+- **Give the instance plenty of RAM** (see [Creating the VM Instance](#creating-the-vm-instance)) — crossplay uses more memory, and running out causes crashes.
+- The server **auto-restarts within ~5 seconds** if it crashes and **saves every 5 minutes**, so a crash loses minimal progress (players just rejoin with the new join code).
+- *(Advanced, Box only)* If you use `USE_BOX`, you can experiment with `BOX64_DYNAREC_BIGBLOCK` in `~/.box64rc`, but it can hurt multi-threaded code — leave it default unless testing.
+
+If crossplay remains too unstable for your group, the fully-reliable options are running **Steam-only** (don't enable crossplay) or hosting on a paid **x86_64** machine where no emulation is involved.
+
+## Admin / ban / permitted lists with crossplay
+
+With crossplay on, players are identified by a **Platform ID**, not a Steam ID. Xbox players show up as `Xbox_<digits>` (for example `Xbox_2535416401464117`). A player can find their own ID in game by pressing **F2**, or you can read it from the server log when they connect (`received local Platform ID Xbox_...`, via `valheim_server logs-live`).
+
+Because this setup starts the server with `-savedir /home/<user>/valheim_data`, the list files live there (not in the default Unity path):
+
+```
+~/valheim_data/adminlist.txt
+~/valheim_data/bannedlist.txt
+~/valheim_data/permittedlist.txt
+```
+
+Add one Platform ID per line, then restart the server. (Note: adding anyone to `permittedlist.txt` blocks everyone not on the list.)
 
 # Modding
+
+**Note:** Mods and crossplay are mutually exclusive — with `-crossplay` enabled, BepInEx will not load and no mods will run. If anyone in your group is on Xbox or Game Pass you need crossplay (so no mods); if you want mods, keep the server Steam-only with crossplay disabled.
 
 [BepInEx](https://github.com/BepInEx/BepInEx) currently do not support ARM, hence modding currently seem to not be possible.  
 If this changes in the future, this section will be updated to reflect that.  
